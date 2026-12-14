@@ -1,0 +1,32 @@
+flare-ds41-trellismx-gb10
+Copyright 2026 the repository authors.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains scripts and documentation only. It does not contain or
+redistribute model weights, sidecars, compiled cores, or signing keys.
+
+Upstream components, fetched at pinned revisions by the scripts:
+
+  NVIDIA/hyperflare-inference (FLARE runtime and ignition)
+    Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+    See the upstream LICENSE for terms.
+
+  local-inference-lab/hyperflare-recipes (recipes)
+    Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+    See the upstream LICENSE for terms.
+
+  local-inference-lab/flashinfer (b12x kernels)
+    Apache License 2.0.
+
+Model artifacts, referenced by revision but not included:
+
+  deepseek-ai/DeepSeek-V4.1-Flash-1017
+    DeepSeek model license; see the model card.
+
+  local-inference-lab/DeepSeek-V4.1-Flash-1017-TrellisMX-2.35bpw-FLARE
+  local-inference-lab/DeepSeek-V4.1-Flash-1017-TrellisMX-2.35bpw-Offload-FLARE
+    MIT per the model cards; signed runtime cores published by Local Inference
+    Lab. Raw quantized checkpoints and quantization scripts are not published.
+
+No warranty. Serving a 763B model on unified-memory nodes is a memory and
+thermal risk; run the smoke and memory checks before exposing the API.

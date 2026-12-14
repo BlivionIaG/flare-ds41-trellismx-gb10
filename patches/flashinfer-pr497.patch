@@ -1,0 +1,113 @@
+diff --git a/flashinfer/experimental/b12x/attention/_shared/mla/compressed_api.py b/flashinfer/experimental/b12x/attention/_shared/mla/compressed_api.py
+index 8c4af8cfba2..d05b8d7653d 100644
+--- a/flashinfer/experimental/b12x/attention/_shared/mla/compressed_api.py
++++ b/flashinfer/experimental/b12x/attention/_shared/mla/compressed_api.py
+@@ -657,6 +657,7 @@ def _run_sm120_compressed_prefill(
+         positions=positions,
+         cos_sin_cache=cos_sin_cache,
+         mxfp8_heads_per_group=mxfp8_heads_per_group,
++        planned_q_rows=getattr(workspace, "max_total_q", None),
+         **extra_kwargs,
+     )
+     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):
+diff --git a/flashinfer/experimental/b12x/attention/_shared/mla/prefill.py b/flashinfer/experimental/b12x/attention/_shared/mla/prefill.py
+index be834bd2b23..6841ee98dee 100644
+--- a/flashinfer/experimental/b12x/attention/_shared/mla/prefill.py
++++ b/flashinfer/experimental/b12x/attention/_shared/mla/prefill.py
+@@ -167,6 +167,7 @@ def run_unified_prefill(
+     h24_mid_out: torch.Tensor | None = None,
+     h24_mid_lse: torch.Tensor | None = None,
+     h24_split_arrive: torch.Tensor | None = None,
++    planned_q_rows: int | None = None,
+ ):
+     """Unified SM120 sparse-MLA single-pass prefill -> BF16 O + base-2 LSE.
+ 
+@@ -340,11 +341,38 @@ def _run_partitioned_mg(
+         from .prefill_mg import run_unified_prefill_mg
+ 
+         partitions = _mg_head_partitions(heads, hpb)
+-        if model_type == ModelType.DSV41 and traits.fp8_internal:
+-            # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
+-            # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
+-            # one 16-head group per CTA. BF16 mode uses the 80.5 KiB hybrid
+-            # SWA/NVFP4 staging layout and supports mg_n_hg=2 (32 heads/CTA).
++        use_single_hg = False
++        if model_type == ModelType.DSV41:
++            if traits.fp8_internal:
++                # DSV4.1 FP8-PV requires 544-byte in-place normalization plus
++                # sidecar scale/ratio buffers (99.7 KiB at mg_n_hg=1), permitting
++                # one 16-head group per CTA.
++                use_single_hg = True
++            elif (
++                heads >= 2 * hpb
++                and heads % hpb == 0
++                and (
++                    mxfp8_wo_out is None
++                    or mxfp8_heads_per_group is None
++                    or (
++                        int(mxfp8_heads_per_group) > 0
++                        and hpb % int(mxfp8_heads_per_group) == 0
++                    )
++                )
++            ):
++                # Single-wave SM occupancy law on SM120: when 16-head CTAs
++                # (mg_n_hg=1) fit in one wave (rows * (heads // hpb) <= sm_count),
++                # each CTA computes half as many heads in the same 1-wave
++                # latency (~1.53-1.61x faster at 0-ULP vs mg_n_hg=2).
++                from b12x._lib.utils.device import get_num_sm
++
++                effective_rows = (
++                    num_tokens if planned_q_rows is None else int(planned_q_rows)
++                )
++                use_single_hg = effective_rows > 0 and effective_rows * (
++                    heads // hpb
++                ) <= get_num_sm(device)
++        if use_single_hg:
+             prefix_heads = heads - heads % hpb
+             partitions = ((1, prefix_heads, 0),) if prefix_heads else ()
+             if prefix_heads != heads:
+diff --git a/flashinfer/experimental/b12x/attention/compressed_sparse_mla/_preparation.py b/flashinfer/experimental/b12x/attention/compressed_sparse_mla/_preparation.py
+index 2110fe11e98..bacec14c759 100644
+--- a/flashinfer/experimental/b12x/attention/compressed_sparse_mla/_preparation.py
++++ b/flashinfer/experimental/b12x/attention/compressed_sparse_mla/_preparation.py
+@@ -743,6 +743,7 @@ def _lower_prefill_launch(
+             swa32_pipe=bool(config.swa32_pipe),
+             h24_mid_out=binding.scratch.h24_mid_out,
+             h24_mid_lse=binding.scratch.h24_mid_lse,
++            planned_q_rows=query.query_rows,
+             **mxfp8_kw,
+         )
+     if not isinstance(retained, tuple) or any(
+diff --git a/flashinfer/experimental/b12x/norm/mhc/_split_lagged.py b/flashinfer/experimental/b12x/norm/mhc/_split_lagged.py
+index 8039869c9d4..97808070215 100644
+--- a/flashinfer/experimental/b12x/norm/mhc/_split_lagged.py
++++ b/flashinfer/experimental/b12x/norm/mhc/_split_lagged.py
+@@ -1,4 +1,4 @@
+-"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, and draft (M <= 256).
++"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, draft, and prefill (M <= 4096).
+ 
+ In lagged hyperconnections, the branch input ``y = RMSNorm(contract(pre_mix, residual_out))``
+ depends only on ``residual_out`` and ``pre_mix`` — not on ``fn @ residual_out`` or the
+@@ -88,11 +88,11 @@
+     _warp_quad_allreduce_sum,
+ )
+ 
+-SPLIT_LAGGED_MAX_TOKENS = 256
++SPLIT_LAGGED_MAX_TOKENS = 4096
+ SPLIT_LAGGED_FUSED_MAX_TOKENS = 8
+ MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 = True
+ SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
+-CLUSTER_AR_MHC_MAX_TOKENS = 256
++CLUSTER_AR_MHC_MAX_TOKENS = 4096
+ _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
+ CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
+ _MAX_CLUSTER_ALLREDUCE_SIZE = 4
+@@ -245,7 +245,7 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
+ 
+     For TP2 (where 1-hop and 2-hop move identical byte volume) or single-token
+     batches (``tokens <= 1``), 1-hop ``"oneshot"`` minimizes round-trip latency.
+-    For multi-token batches (``2 <= tokens <= 256``) with ``world_size >= 3``,
++    For multi-token batches (``2 <= tokens <= 4096``) with ``world_size >= 3``,
+     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
+     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
+     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.

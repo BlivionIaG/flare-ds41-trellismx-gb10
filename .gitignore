@@ -1,0 +1,10 @@
+.env
+.venv/
+artifacts/
+weights/
+checkpoints/
+*.log
+*.safetensors
+*.core
+.pytest_cache/
+__pycache__/

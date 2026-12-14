@@ -1,0 +1,156 @@
+diff --git a/hyperflare_recipes/recipes/deepseek41/attention.py b/hyperflare_recipes/recipes/deepseek41/attention.py
+index 47f948b36..9162649d7 100644
+--- a/hyperflare_recipes/recipes/deepseek41/attention.py
++++ b/hyperflare_recipes/recipes/deepseek41/attention.py
+@@ -715,10 +715,31 @@ def _should_use_request_page_table(
+     )
+ 
+ 
+-def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device):
+-    """Return True when SM120/SM121 prefill can fuse inv-RoPE MXFP8 WO into the MLA epilogue."""
++def _compressed_mla_mode(*, mode: str, mla_tokens: int, heads: int) -> str:
++    """Select compressed sparse MLA execution mode from stage, token count, and local query heads.
++
++    Wide-head configurations (``heads >= 32``, such as DP-Attention with 64 local query heads)
++    use single-pass ``extend`` for ``verify`` and ``decode`` at ``mla_tokens >= 24``. Narrower
++    head partitions (``heads < 32``, such as TP4 with 16 local query heads) switch ``verify`` to
++    ``extend`` at ``mla_tokens >= 128``. Prefill always uses ``extend``; draft stays on ``decode``.
++    """
++    if mode == "prefill":
++        return "extend"
++    if mode == "verify":
++        min_tokens = 24 if int(heads) >= 32 else 128
++        return "extend" if int(mla_tokens) >= min_tokens else "decode"
++    if mode == "decode" and int(heads) >= 32 and int(mla_tokens) >= 24:
++        return "extend"
++    return "decode"
++
++
++def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, device,
++                             dfly_indexed=False):
++    """Return True when SM120/SM121 single-pass extend can fuse inv-RoPE MXFP8 WO into MLA."""
+     return (
+-        mode == "prefill"
++        mode in ("prefill", "verify", "decode")
++        and not dfly_indexed
++        and _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=heads) == "extend"
+         and mla_tokens > 32
+         and heads % 8 == 0
+         and angles is not None
+@@ -887,9 +908,12 @@ def zeros(shape, dtype):
+             query_buf = scratch.query[:prefix_tokens]
+             attended_buf = scratch.attended[:mla_tokens]
+         local_heads = int(query_buf.shape[1])
++        mla_mode = _compressed_mla_mode(mode=mode, mla_tokens=mla_tokens, heads=local_heads)
++        self.mla_mode = mla_mode
+         self.fused_mxfp8_wo = _supports_fused_mxfp8_wo(
+             mode=mode, mla_tokens=mla_tokens, heads=local_heads,
+             output_weight=output_weight, angles=self.angles, device=device,
++            dfly_indexed=self.dfly_indexed,
+         )
+         attended_mxfp8_bases = None
+         if self.fused_mxfp8_wo:
+@@ -1084,11 +1108,10 @@ def alloc_mxfp8(suffix, shape, dtype):
+             self.window_indices[:mla_tokens], self.window_lengths[:mla_tokens], sink_weight,
+             None if self.fused_mxfp8_wo else attended_buf,
+             window_page_size=self.window_page_size,
+-            # Speculative rows use explicit indices into staged caches. Their
+-            # prepared row bound belongs to the decode contract, including
+-            # multi-request verification and noncausal draft blocks.
+-            mode="decode" if mode in ("decode", "verify", "draft") else "extend",
+-            decode_row_capacity=tokens if mode in ("decode", "verify", "draft") else None,
++            # Speculative rows supply explicit indices into staged caches, which single-pass
++            # extend accepts directly; keep decode_row_capacity set only for split-KV decode.
++            mode=mla_mode,
++            decode_row_capacity=mla_tokens if mla_mode == "decode" else None,
+             session=session, name=f"{name}.attention",
+             workspace=workspace, compute_mode=mla_compute_mode, **mla_fused_kwargs, **indexed)
+         self.concurrent_query = None
+diff --git a/tests/recipes/test_deepseek41_fused_mxfp8_wo.py b/tests/recipes/test_deepseek41_fused_mxfp8_wo.py
+index 530b6bff2..1ebeffae7 100644
+--- a/tests/recipes/test_deepseek41_fused_mxfp8_wo.py
++++ b/tests/recipes/test_deepseek41_fused_mxfp8_wo.py
+@@ -128,12 +128,47 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
+     # Reset to SM120 for negative cases.
+     _patch_cuda_arch(monkeypatch, capability=(12, 0))
+ 
+-    # Non-prefill modes remain unfused.
+-    for mode in ("decode", "verify", "draft"):
+-        assert not ds_attention._supports_fused_mxfp8_wo(
++    # Wide-head (64H) decode and verify execute in single-pass extend mode above 24 tokens
++    # and enable fused MXFP8 WO strictly above 32 tokens.
++    for mode in ("decode", "verify"):
++        assert ds_attention._supports_fused_mxfp8_wo(
+             mode=mode, mla_tokens=64, heads=64,
+             output_weight=w_h64, angles=split_angles, device=cuda0,
+         )
++        assert ds_attention._supports_fused_mxfp8_wo(
++            mode=mode, mla_tokens=33, heads=64,
++            output_weight=w_h64, angles=split_angles, device=cuda0,
++        )
++        for tokens in (1, 16, 24, 32):
++            assert not ds_attention._supports_fused_mxfp8_wo(
++                mode=mode, mla_tokens=tokens, heads=64,
++                output_weight=w_h64, angles=split_angles, device=cuda0,
++            )
++
++    # Narrow-head (16H) decode stays unfused; verify enables fusion starting at 128 tokens.
++    for tokens in (64, 128, 256):
++        assert not ds_attention._supports_fused_mxfp8_wo(
++            mode="decode", mla_tokens=tokens, heads=16,
++            output_weight=w_tp4, angles=split_angles, device=cuda0,
++        )
++    assert not ds_attention._supports_fused_mxfp8_wo(
++        mode="verify", mla_tokens=127, heads=16,
++        output_weight=w_tp4, angles=split_angles, device=cuda0,
++    )
++    assert ds_attention._supports_fused_mxfp8_wo(
++        mode="verify", mla_tokens=128, heads=16,
++        output_weight=w_tp4, angles=split_angles, device=cuda0,
++    )
++
++    # Draft and DFly2-indexed attention stay unfused.
++    assert not ds_attention._supports_fused_mxfp8_wo(
++        mode="draft", mla_tokens=64, heads=64,
++        output_weight=w_h64, angles=split_angles, device=cuda0,
++    )
++    assert not ds_attention._supports_fused_mxfp8_wo(
++        mode="verify", mla_tokens=64, heads=64,
++        output_weight=w_h64, angles=split_angles, device=cuda0, dfly_indexed=True,
++    )
+ 
+     # Small M <= 32 stays on unfused a16_tc_gemv path.
+     for tokens in (1, 16, 32):
+@@ -185,6 +220,32 @@ def test_supports_fused_mxfp8_wo_eligibility_matrix(monkeypatch):
+     )
+ 
+ 
++def test_compressed_mla_mode_cutoffs():
++    # Prefill always runs single-pass extend.
++    for heads in (16, 24, 64):
++        for tokens in (1, 16, 24, 128, 4096):
++            assert ds_attention._compressed_mla_mode(mode="prefill", mla_tokens=tokens, heads=heads) == "extend"
++
++    # Wide-head (>= 32 local query heads) switches decode and verify to extend at 24 tokens.
++    for mode in ("decode", "verify"):
++        for heads in (32, 64):
++            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=23, heads=heads) == "decode"
++            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=24, heads=heads) == "extend"
++            assert ds_attention._compressed_mla_mode(mode=mode, mla_tokens=512, heads=heads) == "extend"
++
++    # Narrow-head (< 32 local query heads) keeps decode in decode mode and switches verify at 128 tokens.
++    for heads in (16, 24):
++        for tokens in (1, 24, 64, 128, 512):
++            assert ds_attention._compressed_mla_mode(mode="decode", mla_tokens=tokens, heads=heads) == "decode"
++        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=127, heads=heads) == "decode"
++        assert ds_attention._compressed_mla_mode(mode="verify", mla_tokens=128, heads=heads) == "extend"
++
++    # Draft stays in decode mode across widths and head counts.
++    for heads in (16, 64):
++        for tokens in (1, 24, 64, 128, 512):
++            assert ds_attention._compressed_mla_mode(mode="draft", mla_tokens=tokens, heads=heads) == "decode"
++
++
+ def test_functional_fused_mxfp8_wo_fx_graph_elides_bf16_attended_buffer(monkeypatch):
+     """Functional tracing emits fused MLA->MXFP8 WO custom ops without a BF16 [M, H, 512] intermediate."""
+     tokens, heads, groups, group_width, hidden = 64, 16, 2, 4096, 5120
