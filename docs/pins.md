@@ -14,9 +14,9 @@
 
 | Allocation | Size / Rank | Storage |
 |---|---|---|
-| Resident weights + CUDA graph pool | `102.03 GiB` | GPU / unified RAM |
+| Resident weights + CUDA graph pool | `99.95 GiB` | GPU / unified RAM |
 | Shared KV cache (`4,194,304` tokens, `32,768` pages, `992` snapshot slots) | `3.50 GiB` | GPU / unified RAM (`--kv-cache-limit 4194304`) |
 | Resident Engram scales (`--embedding-table-resident-scales`) | `2.90 GiB` | Host RAM |
 | Engram row cache (`--embedding-table-cache-size 4GiB`, lookahead prefetch) | `4.00 GiB` | Host RAM |
 | Engram embedding tables (layers 1 & 14) | `188.8 GiB` | Local NVMe (`--embedding-table-storage disk`) |
-| Remaining OS headroom (measured after full LIL Bench + SpecBench) | `10.0–13.0 GiB` | Host RAM |
+| Remaining OS headroom (measured under benchmark load) | `12.3–13.1 GiB` | Host RAM |

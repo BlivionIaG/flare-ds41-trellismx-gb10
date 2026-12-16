@@ -9,12 +9,12 @@ flowchart LR
   subgraph Build["One-time SM121 build"]
     GB202["LIL 2.35bpw Core\n(SM120 / gb202)"] --> EXT["scripts/extract.py\nbit-exact unpack"]
     BASE["Base DeepSeek-V4.1\nmetadata + vision/MTP"] --> EXT
-    EXT --> IGN["ignition export\n(TP=2 lockstep, SM121)"]
-    IGN --> CORE["Native SM121 Core\n112 graphs · 8,208 kernels"]
+  EXT --> IGN["ignition export\n(TP=2 lockstep, SM121)"]
+  IGN --> CORE["Native SM121 Core\n116 graphs · 7,223 kernels"]
   end
 
   subgraph Serve["Runtime (2x DGX Spark, 128 GB unified RAM each)"]
-    R0["Spark A · Rank 0\n102.0 GiB GPU · 3.5 GiB KV\nHTTP :8000"] <-->|"Dual-rail 200GbE\nConnectX-7 RoCE"| R1["Spark B · Rank 1\n102.0 GiB GPU · 3.5 GiB KV"]
+    R0["Spark A · Rank 0\n100.0 GiB GPU · 3.5 GiB KV\nHTTP :8000"] <-->|"Dual-rail 200GbE\nConnectX-7 RoCE"| R1["Spark B · Rank 1\n100.0 GiB GPU · 3.5 GiB KV"]
     NVME0["NVMe · 188.8 GiB Engram\n2.9 GiB RAM scales · 4 GiB cache"] -.-> R0
     NVME1["NVMe · 188.8 GiB Engram\n2.9 GiB RAM scales · 4 GiB cache"] -.-> R1
   end
@@ -22,19 +22,22 @@ flowchart LR
   CORE --> R0
 ```
 
-## Verified Hardware & Numbers (2× DGX Spark GB10, 2026-12-14)
+## Verified Hardware & Numbers (2× DGX Spark GB10, 2026-12-16)
+
+Full benchmarks and methodology: <https://blivioniag.github.io/benchmarks/deepseek-v41-flash-flare-spark-tp2/REPORT.html>.
 
 Optimized SM121 core (`hyperflare-recipes` PR #406 + `flashinfer` PR #497 + `--embedding-table-resident-scales` + `4 GiB` Engram row cache):
 
-| Metric | Measured Value | Delta vs Unpatched SM121 |
+| Metric | Measured Value | Delta vs baseline SM121 core |
 |---|---|---|
-| Max context / concurrency | **1,048,576 tokens (1M)** / **16 requests** (`4,194,304` shared KV tokens in `3.5 GiB` / GPU) | `10–13 GiB` RAM free under load |
-| LIL Bench Prefill (32K / 128K) | **6,321 / 6,411 tok/s** (`5.18 s` / `20.44 s` TTFT) | **+6.0% / +6.2%** |
-| LIL Bench Decode C=1 (0K / 64K / 128K) | **46.0 / 45.6 / 46.7 tok/s** | **+14.2% / +4.1% / +4.2%** |
-| LIL Bench Decode C=8 (0K / 64K / 128K) | **170.5 / 171.1 / 175.0 tok/s** (`21.3–21.9/u`, 0K TTFT `219 ms`) | **+14.0% / +10.2% / +12.8%** (TTFT `-89.5%`) |
-| LIL Bench Decode C=16 (0K / 64K / 128K) | **246.5 / 256.0 / 260.0 tok/s** (`15.4–16.2/u`, 0K TTFT `234 ms`) | **+11.5% / +10.0% / +15.1%** (TTFT `-71.8%`) |
-| SpecBench MTP N=7 adaptive (32 prompts) | **58.3 tok/s** mean (Coding `58.0`, LiveCode `59.0`, Knowledge `57.5`) | **+11.4%** (Coding `+15.0%`) |
-| Needle-in-a-haystack (4K → 993K) | **100% pass** through `993,241` prompt tokens (`5,428 tok/s` prefill) | Verified on baseline core |
+| Max context / concurrency | **1,048,576 tokens (1M)** / **16 requests** (`4,194,304` shared KV tokens in `3.5 GiB` / GPU) | `12.3–13.1 GiB` RAM free under load |
+| BetterBench 0.6.1 combined (c=1) | **61.0 tok/s** (160/160 completed) | **+12.6%** |
+| LIL Bench Prefill (32K / 128K) | **6,230 / 6,262 tok/s** (`5.26 s` / `20.93 s` TTFT) | **+4.5% / +3.8%** |
+| LIL Bench Decode C=1 (0K / 64K / 128K) | **47.8 / 43.9 / 50.0 tok/s** | **+18.6% / +0.3% / +11.7%** |
+| LIL Bench Decode C=8 (0K / 64K / 128K) | **169.7 / 180.4 / 175.2 tok/s** (`21.2–22.5/u`, 0K TTFT `222 ms`) | **+13.4% / +16.1% / +12.9%** (TTFT `-89.3%`) |
+| LIL Bench Decode C=16 (0K / 64K / 128K) | **257.1 / 264.6 / 268.9 tok/s** (`16.1–16.8/u`, 0K TTFT `241 ms`) | **+16.3% / +13.7% / +19.0%** (TTFT `-71.0%`) |
+| SpecBench MTP N=7 adaptive (32 prompts) | **59.8 tok/s** mean (Coding `57.1`, LiveCode `63.0`, Knowledge `59.1`) | **+14.4%** (Coding `+13.2%`) |
+| Needle-in-a-haystack (4K → 945K) | **100% pass** through `944,757` prompt tokens (`5,539 tok/s` prefill) | Verified on baseline core |
 | Modalities verified | Text + reasoning, tool calling, native vision (`text+image->text`) | — |
 | Cold restart (after initial CX-7 sync) | ~45 s (`25 s` weight load + `2.9 GiB` scale load / rank) | — |
 
